@@ -12,8 +12,8 @@ uint8_t static_energy;
 uint16_t detect_dist;
 }LD2410B_Data_t;
 
-extern LD2410B_Data_t g_radar_data;
-extern uint8_t frame_updated;
+extern volatile LD2410B_Data_t g_radar_data;
+extern volatile uint8_t frame_updated;
 
 extern volatile uint32_t g_radar_rx_cnt;
 extern volatile uint32_t g_radar_frame_cnt;

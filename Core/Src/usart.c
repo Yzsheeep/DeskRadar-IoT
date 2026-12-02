@@ -291,7 +291,6 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
 /* USER CODE BEGIN 1 */
 int _write(int file, char *ptr, int len)
 {
-    // 将整个字符串缓冲区一次性推入串口 3
     HAL_UART_Transmit(&huart3, (uint8_t *)ptr, len, 0xFFFF);
     return len;
 }

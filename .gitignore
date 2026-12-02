@@ -1,15 +1,16 @@
-# 过滤 IDE 与编辑器的配置文件 (你截图里的前三个文件夹)
+# IDE 与编辑器配置
 .idea/
 .settings/
 .vscode/
 .clangd
+.codex-remote-attachments/
 
-# 过滤 CMake 编译生成的庞大缓存文件夹
+# CMake 构建产物与缓存
 build/
 cmake-build-debug/
 cmake/
 
-# 过滤单片机编译过程中产生的各种零碎中间产物
+# 编译中间产物与固件镜像
 *.o
 *.obj
 *.elf
@@ -17,5 +18,5 @@ cmake/
 *.bin
 *.map
 
-# 过滤本地私有密钥头文件，严禁上传 GitHub
+# 本地私有配置（含 Wi-Fi 与云平台凭据）
 Core/Inc/secret_config.h

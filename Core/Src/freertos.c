@@ -31,6 +31,7 @@
 #include "oled.h"
 #include "radar.h"
 #include "esp01s.h"
+#include "iwdg.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -51,20 +52,21 @@
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
 typedef enum {
-    SEC_SAFE = 0,    // 安全：无入侵
-    SEC_SUSPECT,     // 疑似：雷达检测到目标，进入时间窗口确认
-    SEC_ALERT        // 报警：确认入侵！
+    SEC_SAFE = 0,
+    SEC_SUSPECT,
+    SEC_ALERT
 } Security_Status_t;
 
 typedef struct {
-    uint8_t raw_state;       // 雷达原始状态 (0/1/2/3)
-    uint16_t dist;           // 目标距离 (cm)
-    Security_Status_t sec_level; // 安防定性状态
+    uint8_t raw_state;
+    uint16_t dist;
+    Security_Status_t sec_level;
 } RadarData_t;
 
-// 用于通知 CloudTask 立即上报告警的事件标志
 volatile uint8_t g_need_instant_post = 0;
-
+volatile uint8_t g_hb_display = 0;
+volatile uint8_t g_hb_cloud   = 0;
+volatile Security_Status_t g_sec_level = SEC_SAFE;
 /* USER CODE END Variables */
 /* Definitions for RadarTask */
 osThreadId_t RadarTaskHandle;
@@ -182,54 +184,61 @@ void StartRadarTask(void *argument)
 {
   /* USER CODE BEGIN StartRadarTask */
   RadarData_t send_data = {0};
-  uint8_t hit_count = 0; // 连续检出帧计数器
+  uint8_t hit_count = 0;
   Security_Status_t last_level = SEC_SAFE;
   Radar_Init();
 
   /* Infinite loop */
   for(;;)
   {
-
-    if(frame_updated == 1)
+    if (frame_updated == 1)
     {
       frame_updated = 0;
 
       send_data.raw_state = g_radar_data.status;
       send_data.dist = g_radar_data.detect_dist;
 
-      if(send_data.raw_state > 0)
+      // 仅对有效目标状态(0x01~0x03)累积，排除底噪检测状态(0x04~0x06)
+      if (send_data.raw_state >= 1 && send_data.raw_state <= 3)
       {
-        if(hit_count < 15) hit_count++;
+        if (hit_count < 15) hit_count++;
       }
       else
       {
-        if(hit_count > 0) hit_count--;
+        if (hit_count > 0) hit_count--;
       }
-      if(hit_count >= 5)
+
+      if (hit_count >= 5)
       {
         send_data.sec_level = SEC_ALERT;
-                // 首次切入报警状态时，立即触发云端紧急上报
-        if(last_level != SEC_ALERT)
-          {
-            g_need_instant_post = 1;
-          }
+        if (last_level != SEC_ALERT)
+        {
+          g_need_instant_post = 1;
+        }
       }
-        else if(hit_count > 0)
-        {
-          send_data.sec_level = SEC_SUSPECT;
-        }
-        else
-        {
-          send_data.sec_level = SEC_SAFE;
-        }
+      else if (hit_count > 0)
+      {
+        send_data.sec_level = SEC_SUSPECT;
+      }
+      else
+      {
+        send_data.sec_level = SEC_SAFE;
+      }
 
       last_level = send_data.sec_level;
+      g_sec_level = send_data.sec_level;
 
       osMessageQueuePut(radarQueueHandle, &send_data, 0, 0);
     }
 
+    // 联网初始化阶段仅检查显示任务，联网完成后汇总显示与云端任务心跳统一喂狗
+    if (g_hb_display == 1 && (!g_cloud_online || g_hb_cloud == 1))
+    {
+      g_hb_display = 0;
+      g_hb_cloud = 0;
+      HAL_IWDG_Refresh(&hiwdg);
+    }
     osDelay(20);
-
   }
   /* USER CODE END StartRadarTask */
 }
@@ -252,54 +261,45 @@ void StartDisplayTask(void *argument)
   OLED_PrintString(0, 0, "[ SEC SYSTEM ]", &font16x16, OLED_COLOR_NORMAL);
   OLED_PrintString(0, 16, "Arming System...", &font16x16, OLED_COLOR_NORMAL);
   OLED_ShowFrame();
+
   /* Infinite loop */
   for(;;)
   {
-    status = osMessageQueueGet(radarQueueHandle, &recv_data, NULL, 100);
+    status = osMessageQueueGet(radarQueueHandle, &recv_data, NULL, 500);
     OLED_NewFrame();
-    OLED_PrintString(0,0, "[ SEC SYSTEM ]",&font16x16, OLED_COLOR_NORMAL);
+    OLED_PrintString(0, 0, "[ SEC SYSTEM ]", &font16x16, OLED_COLOR_NORMAL);
 
-    
-    if(status==osOK)
+    if (status == osOK)
     {
-
-
-    if(recv_data.sec_level == SEC_SAFE)
-    {
-       OLED_PrintString(0, 16, "Status: SAFE", &font16x16, OLED_COLOR_NORMAL);
-       OLED_PrintString(0, 32, "Dist  : --- cm", &font16x16, OLED_COLOR_NORMAL);
-       HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
-
-    }
-    else if (recv_data.sec_level == SEC_SUSPECT)
-    {
-      OLED_PrintString(0, 16, "Status: LOCKING", &font16x16, OLED_COLOR_NORMAL);
-      sprintf(disp_buf, "Dist  : %-3d cm", recv_data.dist);
-      OLED_PrintString(0, 32, disp_buf, &font16x16, OLED_COLOR_NORMAL);
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); 
-    }
-    else if (recv_data.sec_level == SEC_ALERT)
-    {
-      OLED_PrintString(0, 16, "! INTRUSION !", &font16x16, OLED_COLOR_NORMAL);
-      sprintf(disp_buf, "Target: %-3d cm", recv_data.dist);
-      OLED_PrintString(0, 32, disp_buf, &font16x16, OLED_COLOR_NORMAL);
-      // 告警时板载 LED 快速翻转闪烁
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET); 
-    }
+      if (recv_data.sec_level == SEC_SAFE)
+      {
+        OLED_PrintString(0, 16, "Status: SAFE", &font16x16, OLED_COLOR_NORMAL);
+        OLED_PrintString(0, 32, "Dist  : --- cm", &font16x16, OLED_COLOR_NORMAL);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+      }
+      else if (recv_data.sec_level == SEC_SUSPECT)
+      {
+        OLED_PrintString(0, 16, "Status: LOCKING", &font16x16, OLED_COLOR_NORMAL);
+        sprintf(disp_buf, "Dist  : %-3d cm", recv_data.dist);
+        OLED_PrintString(0, 32, disp_buf, &font16x16, OLED_COLOR_NORMAL);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+      }
+      else if (recv_data.sec_level == SEC_ALERT)
+      {
+        OLED_PrintString(0, 16, "! INTRUSION !", &font16x16, OLED_COLOR_NORMAL);
+        sprintf(disp_buf, "Target: %-3d cm", recv_data.dist);
+        OLED_PrintString(0, 32, disp_buf, &font16x16, OLED_COLOR_NORMAL);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET); // PC13 低电平点亮
+      }
     }
     else
     {
-      // 队列暂时没有数据时，明确提示等待数据
       OLED_PrintString(0, 16, "Sensor Paused", &font16x16, OLED_COLOR_NORMAL);
     }
 
-
-
-
     OLED_ShowFrame();
-
+    g_hb_display = 1;
   }
- 
   /* USER CODE END StartDisplayTask */
 }
 
@@ -316,21 +316,29 @@ void StartCloudTask(void *argument)
   ESP01S_Init_Wifi();
 
   /* Infinite loop */
-  
-    for(;;)
+  for(;;)
+  {
+    if (g_cloud_online)
     {
-        if(g_cloud_online)
-        {
-          uint16_t snap_dist = g_radar_data.detect_dist;
-          uint8_t snap_status = g_radar_data.status;
-          uint8_t alarm_val = (snap_status > 0) ? 1 : 0;
-            
-          ESP01S_Post_Data(snap_dist, snap_status, alarm_val);
-        }
-        
-        osDelay(1000); 
+      uint16_t snap_dist = g_radar_data.detect_dist;
+      uint8_t snap_status = g_radar_data.status;
+      uint8_t alarm_val = (g_sec_level == SEC_ALERT) ? 1 : 0;
+
+      ESP01S_Post_Data(snap_dist, snap_status, alarm_val);
     }
-     
+    g_hb_cloud = 1;
+
+    // 默认 1s 周期上报；首次进入告警态时提前结束延时立即上报
+    for (uint8_t i = 0; i < 20; i++)
+    {
+      if (g_need_instant_post == 1)
+      {
+        g_need_instant_post = 0;
+        break;
+      }
+      osDelay(50);
+    }
+  }
   /* USER CODE END StartCloudTask */
 }
 
