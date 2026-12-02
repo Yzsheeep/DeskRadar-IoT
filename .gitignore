@@ -16,3 +16,6 @@ cmake/
 *.hex
 *.bin
 *.map
+
+# 过滤本地私有密钥头文件，严禁上传 GitHub
+Core/Inc/secret_config.h
