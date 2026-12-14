@@ -89,7 +89,7 @@ flowchart LR
 将模板 [Core/Inc/secret_config.example.h](Core/Inc/secret_config.example.h) 复制为 `Core/Inc/secret_config.h`（已被 `.gitignore` 忽略），填入实际参数：
 
 ```c
-#define WIFI_SSID        "你的2.4GHz热点名称"
+#define WIFI_SSID        "你的WiFi名称"
 #define WIFI_PASSWORD    "你的WiFi密码"
 
 #define MQTT_HOST        "你的MQTT服务器公网IP"
@@ -123,7 +123,7 @@ flowchart LR
 
 - **后台保活与断线重连**：通过 `RadarGuardService` 前台服务维持 TCP 长连接与 MQTT `PINGREQ` 心跳，网络波动自动重连。
 - **高优先级告警通知**：检测到 `alarm == 2` 且处于布防态时弹出系统级悬浮横幅与锁屏通知，附带闹钟通道脉冲震动；通知栏直接提供 **「立即撤防 (ARM:0)」** 快捷按钮。
-- **构建方式**：详见 [android-app/README.md](android-app/README.md)，在 PowerShell 下执行 `.\android-app\build-apk.ps1` 即可编译签名生成安装包。
+- **获取与构建方式**：可直接从仓库右侧 **GitHub Releases** 下载已签名安装包 `DeskRadar-Guard.apk` 安装体验；如需本地重新编译，详见 [android-app/README.md](android-app/README.md)，在 PowerShell 下执行 `.\android-app\build-apk.ps1` 即可。
 
 ## 构建与烧录
 
