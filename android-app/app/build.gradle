@@ -1,0 +1,15 @@
+plugins {
+    id 'com.android.application' version '8.5.2'
+}
+
+android {
+    namespace 'io.deskradar.guard'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'io.deskradar.guard'
+        minSdk 26
+        targetSdk 34
+        versionCode 4
+        versionName '1.1.1'
+    }
+}

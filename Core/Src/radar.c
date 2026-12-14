@@ -1,6 +1,7 @@
 #include "radar.h"
 #include "usart.h"
 #include <stdint.h>
+#include "esp01s.h"
 
 
 volatile LD2410B_Data_t g_radar_data = {0};
@@ -80,5 +81,9 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         __HAL_UART_CLEAR_OREFLAG(&huart2);
         HAL_UARTEx_ReceiveToIdle_DMA(&huart2, radar_dma_rx_buf, sizeof(radar_dma_rx_buf));
         __HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
+    }
+    else if (huart->Instance == USART1)
+    {
+        ESP01S_RestartRx();
     }
 }

@@ -1,112 +1,129 @@
 # DeskRadar-IoT
 
-基于 **STM32F103C8T6 + HLK-LD2410B 毫米波雷达 + FreeRTOS** 的桌面人体存在检测与安防监测节点。本地通过 OLED 显示目标距离与三级告警状态，并通过 ESP-01S 将属性数据经 MQTT 上报至中国移动 OneNET 平台。
+基于 **STM32F103C8T6 + HLK-LD2410B（24GHz 毫米波雷达）+ AM312（热释电红外）+ FreeRTOS** 的桌面双鉴安防哨兵系统。设备端通过定制扩展底板 `Radar_BaseBoard_V2` 实现本地声光交互与双传感器融合判定，经 ESP-01S 连接自建 Mosquitto MQTT 服务器，与配套原生 Android 客户端 **DeskRadar 哨兵** 完成双向状态同步、远程布撤防与锁屏入侵推送。
 
-![实机运行演示](docs/images/hardware-demo.jpg)
+![V2 扩展底板实机运行](docs/images/hardware-v2.jpg)
 
-*自制 `Radar_BaseBoard` 扩展底板实机运行照片（探测到 50 cm 处目标并触发 `! INTRUSION !` 本地告警与 PC13 指示灯）。*
+*自制 `Radar_BaseBoard_V2` 双层扩展底板上电实拍（默认进入 `[ MODE: DUAL ]` 双鉴模式与 `DISARMED` 撤防待机态；下方左侧为 LD2410B 毫米波雷达，右侧为 AM312 红外探头）。*
 
-## 功能概述
+## 核心特性
 
-- **雷达串口 DMA 接收**：`USART2`（256000 bps）采用 `DMA + IDLE` 空闲中断接收，关闭半传输中断防半包截断，并在错误回调中恢复 `ORE` 溢出异常；解析器同时兼容普通模式（0x02）与工程模式（0x01）数据帧。
-- **积分消抖判定**：对有效目标状态（`0x01 ~ 0x03`）做累加与衰减滤波，划分 `SAFE`、`LOCKING`、`INTRUSION` 三级状态，抑制单帧杂波误报。
-- **本地显示与指示**：通过硬件 `I2C1`（400 kHz，100 ms 超时保护）刷新 SSD1306 128×64 OLED；确认入侵时拉低 `PC13` 点亮板载告警灯。
-- **MQTT 属性上报**：通过 ESP-01S 的 `AT+MQTTPUBRAW` 定长透传机制上报 `distance`、`status`、`alarm` 物模型属性；常规周期 1 s，首次进入告警态时 50 ms 内立即触发上报。
-- **多任务独立看门狗**：启用 `IWDG`（LSI 128 分频，标称约 8 s 超时），汇总显示任务与云端任务心跳后统一喂狗，避免高优先级任务单独喂狗掩盖低优先级阻塞。
+- **毫米波 + 红外双鉴融合防误报**：未报警阶段要求 `LD2410B` 与 `AM312` 同时触发才允许置信度积分越过报警阈值，单雷达动静（如桌面风扇、窗帘摆动）会被封顶在 `LOCKING` 预锁定态，不误鸣警笛；确认闯入后切换为毫米波呼吸微动锁存，目标坐下静止不动导致红外归零时仍可持续保持告警。
+- **双检测模式双端切换**：支持通过板载 `KEY_MODE` 按键或手机 App 分段开关在 **`[ MODE: DUAL ]`（抗干扰双鉴模式）** 与 **`[ MODE: RADAR ]`（高敏单雷达模式）** 之间双向实时切换，兼顾风扇环境防误报与高温/远距离探测需求。
+- **离场延时布防与双向控制**：支持板载 `KEY_ARM` 按键与手机 App 远程指令双端控制，包含 `DISARMED`（撤防待机）、`ARMING`（10 s 非阻塞离场倒计时）、`ARMED`（正式警戒）三态流转。
+- **无源蜂鸣器 PWM 多音调反馈**：利用 `TIM3_CH3` 硬件 PWM 驱动低电平触发无源蜂鸣器模块，非阻塞输出按键确认音（2000 Hz）、离场倒计时滴答音（1500 Hz，最后 3 s 自动倍速）及入侵高低双音警笛（2700 Hz / 1800 Hz 交替）；静音时输出高电平彻底关断驱动三极管，避免音圈直流发热。
+- **双串口差异化接收**：`USART2`（256000 bps）采用 `DMA + IDLE` 空闲中断接收紧凑二进制雷达帧；`USART1`（115200 bps）采用单字节接收中断分拣 AT 发送提示符 `>` 与云端异步下发的 `ARM:1 / ARM:0` 文本指令，并在 `HAL_UART_ErrorCallback` 中自动恢复 `ORE` 溢出错误。
+- **多任务联合看门狗**：启用 `IWDG`（约 8 s 超时），由 `RadarTask` 汇总 `DisplayTask` 与 `CloudTask` 心跳标志后统一喂狗，防止单一高优先级任务掩盖低优先级任务卡死。
+- **配套原生 Android 守护端**：仓库内置 `android-app/` 源码，基于纯 Android SDK 实现轻量级 MQTT 3.1.1 TCP 客户端与前台常驻服务，支持实时距离遥测、一键布撤防、锁屏横幅通知及告警震动。
 
-## 系统结构
+## 系统架构
 
 ```mermaid
 flowchart LR
-    Radar["LD2410B 雷达"] -->|"USART2 / DMA + IDLE"| Parse["协议解析"]
-    Parse --> Data["g_radar_data"]
-    Data --> RadarTask["RadarTask：积分消抖 + 联合喂狗"]
+    Radar["LD2410B 毫米波"] -->|"USART2 / DMA + IDLE"| Parse["帧校验与解析"]
+    PIR["AM312 红外"] -->|"PA4 GPIO"| RadarTask
+    Keys["KEY_ARM / KEY_MODE"] -->|"PB1 / PB12 20ms消抖"| RadarTask
+    Parse --> RadarTask["RadarTask：布防状态机 + 双鉴融合 + 联合喂狗"]
+    RadarTask -->|"TIM3_CH3 PWM"| Buzzer["PB0 无源蜂鸣器"]
     RadarTask -->|"radarQueue (16)"| DisplayTask["DisplayTask"]
-    DisplayTask --> OLED["SSD1306 OLED / I2C1"]
+    DisplayTask -->|"I2C1 400kHz"| OLED["SSD1306 OLED"]
     DisplayTask --> LED["PC13 告警灯"]
-    Data --> CloudTask["CloudTask：周期 / 即时上报"]
-    RadarTask -.->|"g_sec_level / g_need_instant_post"| CloudTask
-    CloudTask -->|"USART1 / AT 指令"| ESP["ESP-01S"]
-    ESP -->|"Wi-Fi / MQTT"| OneNET["OneNET"]
+    RadarTask -.->|"g_sec_level / g_arm_mode / g_need_instant_post"| CloudTask["CloudTask：1s周期 / 50ms抢占上报"]
+    CloudTask <-->|"USART1 AT透传 + 单字节中断"| ESP["ESP-01S"]
+    ESP <-->|"MQTT (status / cmd)"| Broker["自建 Mosquitto (ECS)"]
+    Broker <-->|"前台常驻服务"| App["Android App (DeskRadar 哨兵)"]
 ```
 
-| 任务 | 优先级 | 栈大小 | 职责 |
+| 任务 | 优先级 | 栈大小 | 核心职责 |
 | --- | --- | --- | --- |
-| `RadarTask` | `osPriorityNormal` | 512 B | 20 ms 轮询新帧标志，执行积分消抖并写入消息队列；汇总各任务心跳刷新 `IWDG` |
-| `DisplayTask` | `osPriorityBelowNormal` | 512 B | 阻塞等待 `radarQueue`（超时 500 ms），刷新 OLED 与 `PC13` 输出并更新显示心跳 |
-| `CloudTask` | `osPriorityLow` | 1024 B | 执行 Wi-Fi / MQTT 初始化，按 1 s 周期（20 × 50 ms）或紧急告警标志上报 OneNET |
+| `RadarTask` | `osPriorityNormal` | 512 B | 20 ms 周期扫描按键消抖、消费远程布撤防信箱、维护 10 s 离场倒计时、执行双鉴积分判定、更新 PWM 蜂鸣器频率，并汇总各任务心跳刷新 `IWDG` |
+| `DisplayTask` | `osPriorityBelowNormal` | 512 B | 阻塞读取 `radarQueue`（500 ms 超时），按当前模式与布防状态渲染 OLED 界面、控制 `PC13` 指示灯并上报显示心跳 |
+| `CloudTask` | `osPriorityLow` | 1024 B | 初始化 ESP-01S 连接 Wi-Fi 与 Mosquitto 并订阅 `deskradar/cmd`；默认 1 s 周期（20 × 50 ms）上报状态，状态跳变时 50 ms 内提前结束延时立即上报 |
 
-## 硬件与引脚分配
+## 硬件设计与引脚分配（Radar_BaseBoard_V2）
 
-扩展底板由 Type-C `5 V` 供电：LD2410B 直接接入 `5 V`（工作电流 > 200 mA），ESP-01S 与 OLED 由板载独立 `AMS1117-3.3`（`3V3_WIFI`）供电，避免 Wi-Fi 射频发射峰值电流拉低主控电源。
+![V2 扩展底板原理图](docs/images/schematic-v2.jpg)
 
-| 模块 | STM32 引脚 | 连接目标 / 说明 |
+*`Radar_BaseBoard_V2` 原理图（注：`H3` 采用标准 `VCC - I/O - GND` 三线接口，引脚 `PB0` 复用为 `TIM3_CH3`，实机接入低电平触发无源蜂鸣器模块以支持 PWM 变调）。*
+
+供电分区上，底板通过核心板 Type-C 引入 `5 V`（需使用 USB-A 转 Type-C 供电线）：`LD2410B` 直接由 `5 V` 供电；`ESP-01S`、`OLED` 与蜂鸣器由板载独立 `AMS1117-3.3`（`3V3_WIFI` 网络）供电，隔离 Wi-Fi 射频发射峰值电流；`AM312` 接入主控板干净 `3.3 V`（`VCC`）以降低模拟热释电前端电源纹波。
+
+| 外设模块 | STM32 引脚 | 配置 / 连接说明 |
 | --- | --- | --- |
-| ESP-01S | `PA9` / `USART1_TX` | ESP-01S `RXD`（115200，8N1） |
-| ESP-01S | `PA10` / `USART1_RX` | ESP-01S `TXD` |
-| LD2410B | `PA2` / `USART2_TX` | 雷达 `UART_Rx`（256000，8N1） |
-| LD2410B | `PA3` / `USART2_RX` | 雷达 `UART_Tx`（`DMA1_Channel6`） |
-| OLED | `PB6` / `I2C1_SCL` | SSD1306 `SCL`（400 kHz，从机地址 `0x78`） |
-| OLED | `PB7` / `I2C1_SDA` | SSD1306 `SDA` |
-| 调试串口 | `PB10` / `USART3_TX` | USB-TTL `RX`，重定向 `printf`（115200，8N1） |
-| 调试串口 | `PB11` / `USART3_RX` | USB-TTL `TX`（可选） |
-| 告警灯 | `PC13` | 低电平点亮，确认入侵时拉低 |
-| 下载口 | `PA13` / `PA14` | `SWDIO` / `SWCLK` |
+| ESP-01S | `PA9` / `PA10` | `USART1_TX` / `USART1_RX`（115200，8N1，开启全局接收中断） |
+| LD2410B 毫米波 | `PA2` / `PA3` | `USART2_TX` / `USART2_RX`（256000，8N1，`DMA1_Channel6` + `IDLE`） |
+| AM312 红外 | `PA4` | `GPIO_Input`（`Pull-down`，检测到移动热源输出高电平） |
+| 无源蜂鸣器模块 | `PB0` | `TIM3_CH3` PWM 输出（`PSC=71`, `1 MHz` 计数基准，`TIM_OCPOLARITY_LOW`） |
+| `KEY_ARM` 布防键 | `PB1` | `GPIO_Input`（`Pull-up`，按下接地，本地切换布防 / 撤防） |
+| `KEY_MODE` 模式键 | `PB12` | `GPIO_Input`（`Pull-up`，按下接地，切换 `DUAL` 双鉴 / `RADAR` 单雷达模式） |
+| SSD1306 OLED | `PB6` / `PB7` | `I2C1_SCL` / `I2C1_SDA`（400 kHz，地址 `0x78`，100 ms 发送超时保护） |
+| 板载指示灯 | `PC13` | `GPIO_Output`（确认 `SEC_ALERT` 入侵告警时拉低点亮） |
+| 调试烧录口 | `PA13` / `PA14` | `SWDIO` / `SWCLK` |
 
-## 本地状态判定
+## 布防与双鉴状态机
 
-状态机位于 [Core/Src/freertos.c](Core/Src/freertos.c) 的 `StartRadarTask()` 中，每收到一帧有效雷达数据更新一次计数：
+核心逻辑位于 [Core/Src/freertos.c](Core/Src/freertos.c) 的 `StartRadarTask()` 中：
 
-1. 原始状态 `1 <= raw_state <= 3`（运动、静止或运动+静止目标）时，`hit_count` 加 1，上限为 15。
-2. 其余状态时，`hit_count` 减 1，下限为 0。
-3. 安防等级映射：
+1. **布防三态流转**：
+   - `MODE_DISARMED (0)`：上电默认态，重置 `hit_count = 0` 且不触发声光或云端告警。
+   - `MODE_ARMING (1)`：按下 `KEY_ARM` 或收到 `ARM:1` 后进入，通过 `osKernelGetTickCount() - arm_start_tick` 计算 10 s 非阻塞离场倒计时（天然免疫 32 位无符号滴答回绕），期间可随时响应撤防取消。
+   - `MODE_ARMED (2)`：倒计时满 10 s 后正式进入警戒监控。
+2. **双鉴积分判定（仅在 `MODE_ARMED` 下生效，每帧 100 ms 更新一次）**：
+   - 当雷达存在有效目标（`1 <= raw_state <= 3`）时：
+     - 若处于单雷达模式（`g_dual_mode == 0`）、或红外同步触发（`pir_val == 1`）、或已处于报警锁存态（`last_level == SEC_ALERT`），`hit_count` 递增至上限 `15`；
+     - 若处于双鉴模式且未报警、仅有雷达单边触发（`pir_val == 0`），`hit_count` 被限制在 `3`（屏幕提示 `Checking PIR...`），拦截风扇与窗帘误报。
+   - 当雷达无目标（`raw_state == 0`）时：`hit_count` 递减至 `0`，平滑退出告警。
 
-| `hit_count` | 状态枚举 | OLED 显示 | `PC13` 电平 |
+| `hit_count` | 安防等级 | OLED 显示 | 蜂鸣器与 `PC13` 动作 |
 | --- | --- | --- | --- |
-| `0` | `SEC_SAFE` | `Status: SAFE` | 高电平（灭） |
-| `1 ~ 4` | `SEC_SUSPECT` | `Status: LOCKING` | 高电平（灭） |
-| `5 ~ 15` | `SEC_ALERT` | `! INTRUSION !` | 低电平（亮） |
+| `0` | `SEC_SAFE (0)` | `Status: SAFE` | 静音，`PC13` 灭 |
+| `1 ~ 4` | `SEC_SUSPECT (1)` | `Status: LOCKING`（双鉴下附 `Checking PIR...`） | 静音，`PC13` 灭 |
+| `5 ~ 15` | `SEC_ALERT (2)` | `! INTRUSION !` + 实时距离 | 2700 Hz / 1800 Hz 双音警笛，`PC13` 亮，50 ms 立即上报 |
 
-## OneNET 配置与数据格式
+## MQTT 通信协议与凭据配置
 
-网络驱动位于 [Core/Src/esp01s.c](Core/Src/esp01s.c)，敏感凭据通过本地私有头文件管理，不纳入 Git 版本控制。
+服务端采用自建 `Mosquitto`（关闭匿名访问，启用账号密码鉴权）；单片机端网络代码位于 [Core/Src/esp01s.c](Core/Src/esp01s.c)，所有私密凭据均通过本地未跟踪头文件隔离。
 
-### 凭据配置步骤
+### 1. 本地凭据配置
 
-1. 为 ESP-01S 烧录支持 `AT+MQTTUSERCFG`、`AT+MQTTCONN`、`AT+MQTTPUBRAW` 的 AT 固件。
-2. 将 [Core/Inc/secret_config.example.h](Core/Inc/secret_config.example.h) 复制为 `Core/Inc/secret_config.h`（已在 `.gitignore` 中排除）：
-   ```bash
-   cp Core/Inc/secret_config.example.h Core/Inc/secret_config.h
-   ```
-3. 在 `Core/Inc/secret_config.h` 中填入自己的 2.4 GHz Wi-Fi 名称密码，以及 OneNET 设备名、产品 ID 和计算的鉴权 Token。
+将模板 [Core/Inc/secret_config.example.h](Core/Inc/secret_config.example.h) 复制为 `Core/Inc/secret_config.h`（已被 `.gitignore` 忽略），填入实际参数：
 
-发布主题格式（`mqtts.heclouds.com:1883`）：
+```c
+#define WIFI_SSID        "你的2.4GHz热点名称"
+#define WIFI_PASSWORD    "你的WiFi密码"
 
-```text
-$sys/<ONENET_PROD_ID>/<ONENET_DEV_NAME>/thing/property/post
+#define MQTT_HOST        "你的MQTT服务器公网IP"
+#define MQTT_PORT        1883
+#define MQTT_CLIENT_ID   "DeskRadar_F103"
+#define MQTT_USER        "MQTT用户名"
+#define MQTT_PASSWORD    "MQTT密码"
 ```
 
-### 物模型属性
+### 2. 上下行 Topic 格式
 
-| 标识符 | 类型 / 取值 | 说明 |
-| --- | --- | --- |
-| `distance` | 整数（cm） | 雷达综合探测距离 `detect_dist` |
-| `status` | `0 / 1 / 2 / 3` | LD2410B 原始状态：无人 / 运动 / 静止 / 运动与静止 |
-| `alarm` | `0 / 1` | 本地消抖确认 `SEC_ALERT` 时为 `1`，安全或疑似状态为 `0` |
+- **上行状态主题**：`deskradar/status`（通过 `AT+MQTTPUBRAW` 等待 `>` 提示符后定长透传）
+  ```json
+  {"dist":58,"state":3,"alarm":2,"armed":2,"mode":1}
+  ```
+  - `dist`：雷达综合探测距离（cm）
+  - `state`：LD2410B 原始目标状态（`0` 无人 / `1` 运动 / `2` 静止 / `3` 运动+静止）
+  - `alarm`：安防等级（`0` 安全 / `1` 疑似锁定 / `2` 确认入侵告警）
+  - `armed`：布防状态（`0` 撤防待机 / `1` 10s 离场倒计时 / `2` 正式布防）
+  - `mode`：检测模式（`1` 抗干扰双鉴模式 / `0` 高敏单雷达模式）
 
-示例报文：
+- **下行控制主题**：`deskradar/cmd`
+  - `ARM:1`：启动 10 s 离场布防（仅在 `DISARMED` 状态下生效）
+  - `ARM:0`：立即撤防并消除声光告警（任意状态下均生效）
+  - `MODE:1`：切换为抗干扰双鉴模式（`[ MODE: DUAL ]`）
+  - `MODE:0`：切换为高敏单雷达模式（`[ MODE: RADAR ]`）
 
-```json
-{
-  "id": "1",
-  "version": "1.0",
-  "params": {
-    "distance": { "value": 50 },
-    "status": { "value": 3 },
-    "alarm": { "value": 1 }
-  }
-}
-```
+## Android 客户端（DeskRadar 哨兵）
+
+配套手机端工程位于 [android-app/](android-app/)，无需引入第三方重型依赖库，直接基于 Android SDK 34 构建：
+
+- **后台保活与断线重连**：通过 `RadarGuardService` 前台服务维持 TCP 长连接与 MQTT `PINGREQ` 心跳，网络波动自动重连。
+- **高优先级告警通知**：检测到 `alarm == 2` 且处于布防态时弹出系统级悬浮横幅与锁屏通知，附带闹钟通道脉冲震动；通知栏直接提供 **「立即撤防 (ARM:0)」** 快捷按钮。
+- **构建方式**：详见 [android-app/README.md](android-app/README.md)，在 PowerShell 下执行 `.\android-app\build-apk.ps1` 即可编译签名生成安装包。
 
 ## 构建与烧录
 
@@ -117,20 +134,20 @@ $sys/<ONENET_PROD_ID>/<ONENET_DEV_NAME>/thing/property/post
 - GNU Arm Embedded Toolchain（`arm-none-eabi-gcc` 11+）
 - STM32CubeProgrammer 或 OpenOCD + ST-Link
 
-### 构建步骤
+### 编译步骤
 
-仓库默认忽略 CubeMX 生成的 `cmake/` 工具链辅助目录。首次克隆后：
+仓库默认忽略 CubeMX 生成的 `cmake/` 辅助目录。首次克隆后：
 
-1. 按上节创建 `Core/Inc/secret_config.h`。
-2. 使用 STM32CubeMX 打开 [DeskRadar-IoT.ioc](DeskRadar-IoT.ioc) 生成 CMake 构建脚本（或补齐本地 `cmake/` 目录），并确认 [CMakePresets.json](CMakePresets.json) 中的 Ninja 路径与本机一致。
-3. 在工程根目录编译：
+1. 按上文创建并填写 `Core/Inc/secret_config.h`。
+2. 使用 STM32CubeMX 打开 [DeskRadar-IoT.ioc](DeskRadar-IoT.ioc) 点击 `GENERATE CODE` 生成本地 `cmake/` 构建脚本，并确认 [CMakePresets.json](CMakePresets.json) 工具链路径与本机一致。
+3. 在工程根目录执行编译：
 
 ```bash
 cmake --preset Debug
 cmake --build --preset Debug
 ```
 
-生成的固件位于 `build/Debug/DeskRadar-IoT.elf`，通过 ST-Link SWD 接口烧录并复位即可运行。
+编译产物为 `build/Debug/DeskRadar-IoT.elf`，通过 ST-Link SWD 接口烧录复位即可运行。
 
 ## 目录结构
 
@@ -138,31 +155,36 @@ cmake --build --preset Debug
 DeskRadar-IoT/
 ├── Core/
 │   ├── Inc/
-│   │   ├── secret_config.example.h  # Wi-Fi 与 OneNET 凭据宏模板
-│   │   ├── radar.h                  # LD2410B 数据结构与接口
-│   │   ├── esp01s.h                 # ESP-01S 联网与上报接口
-│   │   └── oled.h                   # SSD1306 显示接口
+│   │   ├── secret_config.example.h  # Wi-Fi 与 MQTT 凭据宏模板（脱敏）
+│   │   ├── radar.h                  # LD2410B 数据帧结构与接口
+│   │   ├── esp01s.h                 # ESP-01S 联网、订阅与上报接口
+│   │   ├── oled.h                   # SSD1306 显示驱动接口
+│   │   └── tim.h                    # TIM3_CH3 PWM 定时器头文件
 │   └── Src/
 │       ├── main.c                   # 时钟、外设初始化与内核启动
-│       ├── freertos.c               # 三任务调度、积分消抖与联合喂狗
-│       ├── radar.c                  # USART2 DMA+IDLE 接收与帧解析
-│       ├── esp01s.c                 # MQTT AT 连接与定长透传上报
+│       ├── freertos.c               # 三任务调度、双鉴状态机、按键消抖、PWM 音效与联合喂狗
+│       ├── radar.c                  # USART2 DMA+IDLE 接收、帧解析与串口错误恢复
+│       ├── esp01s.c                 # USART1 单字节中断分拣、MQTT 连接订阅与定长透传
 │       ├── oled.c / font.c          # SSD1306 驱动与字库
-│       └── iwdg.c / usart.c / i2c.c # 独立看门狗与总线配置
+│       └── tim.c / gpio.c / iwdg.c  # PWM、GPIO 与独立看门狗配置
+├── android-app/                     # 配套原生 Android 客户端（DeskRadar 哨兵）
 ├── docs/images/
-│   └── hardware-demo.jpg            # 扩展底板实机运行照片
+│   ├── hardware-v2.jpg              # Radar_BaseBoard_V2 实机运行照片
+│   ├── schematic-v2.jpg             # Radar_BaseBoard_V2 原理图
+│   └── hardware-demo.jpg            # 初代 V1 底板运行照片（归档保留）
 ├── Drivers/                         # CMSIS 与 STM32F1xx HAL 驱动
-├── Middlewares/Third_Party/         # FreeRTOS 内核与 CMSIS-RTOS2 封装
-├── DeskRadar-IoT.ioc                # STM32CubeMX 工程文件
-└── CMakeLists.txt                   # CMake 构建入口
+├── Middlewares/Third_Party/         # FreeRTOS 内核与 CMSIS-RTOS v2 封装
+├── DeskRadar-IoT.ioc                # STM32CubeMX 工程配置文件
+└── CMakeLists.txt                   # CMake 顶层构建配置
 ```
 
-## 实机测试与已知限制
+## 实机测试与已知物理边界
 
-- **串口接收稳定性**：在 `256000` bps 下上板实测连续接收 `73,117` 字节，成功校验解包 `3,179` 帧（`73117 / 3179 = 23` 字节/帧），测试期间无丢字节与错包。
-- **AT 联网状态检查**：`ESP01S_Init_Wifi()` 目前按固定延时顺序下发初始化指令后置位 `g_cloud_online`，未解析每一步的 `OK/ERROR` 回执或做掉线重连；单次上报时若 400 ms 内未收到 `>` 提示符会自动放弃本次发送。
-- **单向数据流**：当前仅实现设备端属性上报，尚未接入云端下行命令（如远程布防 / 撤防控制）。
-- **单步调试提示**：硬件已启用 `IWDG`，使用 ST-Link 断点暂停超过约 8 s 会触发看门狗复位。
+- **高速串口 DMA 稳定性**：在 `256000` bps 下实测连续接收 `73,117` 字节，完整校验解包 `3,179` 帧（`73117 / 3179 = 23` 字节/帧），无丢字节与错包。
+- **双鉴传感器的物理权衡**：`AM312` 依赖人体与背景环境的温差且远红外无法穿透普通塑料外壳，有效触发距离约 `2 ~ 3 m`（短于毫米波雷达的 `5 ~ 6 m`），在夏季室温接近体表温度时灵敏度会下降；工程中通过 `KEY_MODE` 保留单毫米波模式作为高温与远距离场景的切换兜底。
+- **雷达默认无人保持延时**：`LD2410B` 出厂默认“无人持续时间”为 `5 s`，若人在 10 s 倒计时末尾（如第 8~9 s）才离开防区，单雷达模式下余留状态可能跨过第 10 s 边界；可通过 `HLKRadarTool` 蓝牙工具将该参数调小至 `1 ~ 2 s` 并按桌面实际纵深收缩最远距离门。
+- **AT 回执驱动快速联网与重连边界**：`ESP01S_Init_Wifi()` 基于串口中断行缓冲检测 `OK` 回执提前推进下一步（将冷启动联网耗时从固定 13.5 s 缩短至约 3 ~ 4 s），但尚未实现运行期 Wi-Fi 掉线自动重连；单次上报若 400 ms 内未收到 `>` 提示符会自动跳过以防污染 AT 解析器。
+- **SWD 断点调试注意**：硬件已启用约 8 s 超时的 `IWDG`，单步调试暂停超时会触发看门狗复位。
 
 ## 第三方代码说明
 

@@ -4,8 +4,10 @@
 #define WIFI_SSID        "WiFi名称"
 #define WIFI_PASSWORD    "WiFi密码"
 
-#define ONENET_DEV_NAME  "设备名"
-#define ONENET_PROD_ID   "产品ID"
-#define ONENET_TOKEN     "Token签名串"
+#define MQTT_HOST        "公网ip"
+#define MQTT_PORT        端口号
+#define MQTT_CLIENT_ID   "客户端ID"
+#define MQTT_USER        "MQTT用户"
+#define MQTT_PASSWORD    "MQTT密码"
 
 #endif
